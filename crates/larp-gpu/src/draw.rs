@@ -431,6 +431,13 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    /// Last `(list.id(), list.mesh_emu_flush_gen())` seen by this state:
+    /// when a deferred emulated mesh batch flushes, root signatures, PSOs,
+    /// and topology changed on `list`.
+    mesh_emu_flush_gen: (u64, u32),
+    /// Last `(list.id(), self.pipeline)` whose emulated mesh PSO/roots were
+    /// registered with `list.keep(...)` and `list.used_pipeline(...)`.
+    mesh_emu_kept: (u64, usize),
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -2140,6 +2147,8 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            mesh_emu_flush_gen,
+            mesh_emu_kept,
             heap_tables,
             dynamic,
             held,
@@ -2199,6 +2208,8 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        *mesh_emu_flush_gen = (0, 0);
+        *mesh_emu_kept = (0, 0);
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -2500,6 +2511,7 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        list.flush_mesh_emu();
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
