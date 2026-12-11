@@ -3711,6 +3711,18 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Bitmasks of `mesh_emu` ring slots (0..64) currently left in
+    /// `NON_PIXEL_SHADER_RESOURCE` (`output`, `slot_map`) or
+    /// `INDIRECT_ARGUMENT` (`indirect`) on this command list so we never
+    /// emit per-draw `-> COMMON` full-pipeline drains; transitioned back to
+    /// `COMMON` once in `HostList::close()`.
+    mesh_emu_out_srv: u64,
+    mesh_emu_ind_arg: u64,
+    mesh_emu_map_srv: u64,
+    mesh_emu_compact_read: u64,
+    mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
+    mesh_emu_batch_mask: u64,
+    mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
 impl Deferred {
@@ -3754,6 +3766,13 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            mesh_emu_out_srv,
+            mesh_emu_ind_arg,
+            mesh_emu_map_srv,
+            mesh_emu_compact_read,
+            mesh_emu_batch,
+            mesh_emu_batch_mask,
+            mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -3781,6 +3800,13 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *mesh_emu_out_srv = 0;
+        *mesh_emu_ind_arg = 0;
+        *mesh_emu_map_srv = 0;
+        *mesh_emu_compact_read = 0;
+        mesh_emu_batch.clear();
+        *mesh_emu_batch_mask = 0;
+        mesh_emu_om_tail.clear();
     }
 }
 
@@ -6464,6 +6490,43 @@ impl Host {
             tracing::info!(supported, "host device: depth bounds test");
             supported
         })
+    }
+
+    /// Creates a device-local UAV buffer of `size` bytes, now.
+    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local buffer.
+        unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        buffer
     }
 
     /// A new list, open for recording on one of this thread's allocators.
@@ -10457,6 +10520,63 @@ impl HostList {
         }
         self.closed_side(LEASE_LIST);
     }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `output`
+    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
+    /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
+    pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_out_srv & bit) != 0 {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            d.mesh_emu_out_srv |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `indirect`
+    /// buffer on this list (`COMMON` on first use, else `INDIRECT_ARGUMENT`)
+    /// and marks it as `INDIRECT_ARGUMENT`.
+    pub(crate) fn mesh_emu_take_indirect(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_ind_arg & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_ind_arg |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `slot_map`
+    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
+    /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
+    pub(crate) fn mesh_emu_take_slot_map(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_map_srv & bit) != 0 {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            d.mesh_emu_map_srv |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `compact`
+    /// buffer on this list (`COMMON` on first use, else `INDEX_BUFFER | INDIRECT_ARGUMENT`)
+    /// and marks it as `INDEX_BUFFER | INDIRECT_ARGUMENT`.
+    pub(crate) fn mesh_emu_take_compact(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_compact_read & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_compact_read |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
 
     /// Opens the list for recording on one of this thread's allocators,
     /// with nothing of its last recording kept. Only after the list's last
