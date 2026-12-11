@@ -622,9 +622,6 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
@@ -991,6 +988,10 @@ impl HostPipeline {
                     gfx_srv_param,
                 }),
             });
+        }
+
+        if mesh.is_some() && !host()?.mesh_shaders() {
+            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
 
         // The root signature the translated shaders' bindings define.
