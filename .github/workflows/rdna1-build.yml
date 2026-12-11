@@ -1,0 +1,27 @@
+name: RDNA1 Windows build
+on:
+  push:
+    branches: ['exp/rdna1-mesh-001']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate Windows SDK DXC
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) { throw "Windows SDK x64 DXC not found" }
+          $dxc.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build
+        run: cargo build --locked --release -p larp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-rdna1-experimental
+          path: target/release/larp.exe
+          if-no-files-found: error
