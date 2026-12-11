@@ -111,6 +111,8 @@ pub mod host;
 pub mod key;
 mod lower;
 mod made;
+pub(crate) mod mesh_emu;
+pub use mesh_emu::{MeshEmu, MeshOutput, unpack_vertex_shader};
 mod own_bits;
 mod rect;
 mod sampler;
