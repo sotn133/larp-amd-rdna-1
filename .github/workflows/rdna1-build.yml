@@ -22,8 +22,23 @@ jobs:
         run: cargo build --locked --release -p larp
       - name: Test mesh cache roundtrip
         run: cargo test --locked --release -p larp-gpu --lib shader_cache::tests::mesh_cache_roundtrip
+      - name: Stage RDNA1 runtime
+        shell: pwsh
+        run: |
+          $out = New-Item -ItemType Directory -Force dist/rdna1
+          Copy-Item target/release/larp.exe $out.FullName
+          Copy-Item scripts/Launch-RDNA1.ps1,scripts/Play-RDNA1.cmd $out.FullName
+          foreach ($dll in @('dxcompiler.dll','dxil.dll')) {
+            $source = Join-Path (Split-Path $env:DXC) $dll
+            if (!(Test-Path $source)) { throw "Missing SDK runtime $dll" }
+            Copy-Item $source $out.FullName
+          }
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $out.FullName 'Launch-RDNA1.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { throw ($errors | Out-String) }
       - uses: actions/upload-artifact@v4
         with:
           name: larp-rdna1-experimental
-          path: target/release/larp.exe
+          path: dist/rdna1/
           if-no-files-found: error
