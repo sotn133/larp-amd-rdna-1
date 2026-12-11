@@ -27,6 +27,11 @@ jobs:
         run: |
           $out = New-Item -ItemType Directory -Force dist/rdna1
           Copy-Item target/release/larp.exe $out.FullName
+          $replacements = 'target/shader-replace'
+          if (!(Test-Path $replacements -PathType Container)) { throw 'Compiled replacement shader directory missing' }
+          if (!(Get-ChildItem $replacements -Filter *.dxil -File)) { throw 'No compiled replacement shaders' }
+          Copy-Item $replacements (Join-Path $out.FullName 'shader-replace') -Recurse -Force
+          if (!(Get-ChildItem (Join-Path $out.FullName 'shader-replace') -Filter *.dxil -File)) { throw 'Packaged replacement shaders missing' }
           Copy-Item scripts/Launch-RDNA1.ps1,scripts/Play-RDNA1.cmd $out.FullName
           foreach ($dll in @('dxcompiler.dll','dxil.dll')) {
             $source = Join-Path (Split-Path $env:DXC) $dll
