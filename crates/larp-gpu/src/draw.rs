@@ -3039,22 +3039,50 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    /// Invalidates cached root/PSO/topology state if a deferred `mesh_emu`
+    /// batch flushed commands into `list` since our last draw/dispatch.
+    fn sync_mesh_emu_flush(&mut self, list: &HostList) {
+        let now = (list.id(), list.mesh_emu_flush_gen());
+        if self.mesh_emu_flush_gen != now {
+            let same_list = self.mesh_emu_flush_gen.0 == now.0;
+            self.mesh_emu_flush_gen = now;
+            if same_list {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                self.input_index = None;
+                self.sent.begin(false);
+                self.sent.begin(true);
+                if self.topology_set && self.topology != 4 {
+                    let t = self.topology;
+                    self.topology_set = false;
+                    self.set_topology(list, t);
+                }
+            }
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_inner(list, p, &p.pso, &p.root, &p.stages, compute, compute)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, pso: &ID3D12PipelineState, root_sig: &ID3D12RootSignature, stages: &[crate::pipeline::host::Stage], compute_title: bool, compute_host: bool) -> bool {
+        self.sync_mesh_emu_flush(list);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+        if compute_host || crate::cardzones::draws_by_pipeline() {
+            crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
-        self.watch_picks(p, compute);
+        self.watch_picks(p, compute_title);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3076,31 +3104,31 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
-        let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        let root = root_sig.as_raw() as usize;
+        if self.host_roots[usize::from(compute_host)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
+                if compute_host {
+                    l.SetComputeRootSignature(root_sig);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(root_sig);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
+            self.host_roots[usize::from(compute_host)] = root;
+            self.sent.begin(compute_host);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep(pso);
+            list.keep(root_sig);
         }
-        for stage in &p.stages {
+        for stage in stages {
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3132,7 +3160,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, compute_title, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3145,7 +3173,7 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                self.sampler_tables(list, &plan.table_used, compute_title);
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -3167,7 +3195,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, compute_title, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -3181,7 +3209,7 @@ impl State {
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        let roots = if compute_title { &self.compute_title } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
@@ -3189,7 +3217,7 @@ impl State {
                     }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(compute_title, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
                     let listed = made
@@ -3197,11 +3225,11 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(compute_title, u.slot, u.root, u.dword),
                     };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
+                unsafe { self.sent.constants(list, compute_host, param, &values) };
                 self.scratch.values = values;
             }
             self.scratch.made = made;
@@ -3214,7 +3242,7 @@ impl State {
                         if let Some(m) = &memory {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
-                            unsafe { self.sent.set(list, compute, param, Arg::Srv, m.directory) };
+                            unsafe { self.sent.set(list, compute_host, param, Arg::Srv, m.directory) };
                         }
                         continue;
                     }
@@ -3223,14 +3251,14 @@ impl State {
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                            .and_then(|(slot, dword)| self.structure_view_address(compute_title, slot, dword));
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
                             return false;
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
                         // SAFETY: an open list; the structure lives while the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) };
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_TABLES {
@@ -3239,7 +3267,7 @@ impl State {
                         if let Some(handle) = list_view {
                             // SAFETY: an open list; the slot is in the bound
                             // view heap and the list holds the chunk.
-                            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+                            unsafe { self.sent.set(list, compute_host, param, Arg::Table, handle.ptr) };
                         }
                         continue;
                     }
@@ -3249,7 +3277,7 @@ impl State {
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader picks buffers from one that is not set"),
                         }
                         continue;
@@ -3260,16 +3288,16 @@ impl State {
                         // title's view, which the shader adds to its offsets.
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader reads buffers through one that is not set"),
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, size)) = self.roots_ref(compute_title).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute_host) {
                             return false;
                         }
                         continue;
@@ -3279,7 +3307,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_srv_at(&mut self.sent, list, gpu, param, compute_host) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3296,7 +3324,7 @@ impl State {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    unsafe { self.sent.set(list, compute_host, param, Arg::Cbv, gpu) };
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -3313,14 +3341,14 @@ impl State {
                     };
                     // SAFETY: an open list; the pool lives as long as the process, the array
                     // while the list holds it.
-                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    unsafe { self.sent.set(list, compute_host, param, Arg::Uav, gpu) };
                     continue;
                 }
                 if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
                     // Ours: comparison mode's counters (`crate::rt`).
                     let Some(gpu) = crate::rt::counters() else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
-                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    unsafe { self.sent.set(list, compute_host, param, Arg::Uav, gpu) };
                     continue;
                 }
                 if slot == larp_shader::emit::SLOT_FAULTS {
@@ -3328,11 +3356,11 @@ impl State {
                     if let Some(m) = &memory {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Uav, m.faults) };
+                        unsafe { self.sent.set(list, compute_host, param, Arg::Uav, m.faults) };
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(compute_title).get(usize::from(slot)) {
                     Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "root view: a shader writes through one the title did not set");
@@ -3341,7 +3369,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute_host, writes) {
                     return false;
                 }
                 #[cfg(feature = "diagnostics")]
