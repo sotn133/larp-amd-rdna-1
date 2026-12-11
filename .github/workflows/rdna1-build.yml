@@ -49,6 +49,21 @@ jobs:
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing Agility SDK runtime $dll" }
             Copy-Item -LiteralPath $source -Destination $runtime.FullName
           }
+          # Use the pinned NoMesh distribution only for its redistributable FidelityFX runtime.
+          $refZip = Join-Path $env:RUNNER_TEMP 'nomesh-v0.6.0.zip'
+          $refDir = Join-Path $env:RUNNER_TEMP 'nomesh-v0.6.0'
+          Invoke-WebRequest -Uri 'https://github.com/cgz12345/larp-nomesh-patch/releases/download/v0.6.0/larp-nomesh-v0.6.0-win64.zip' -OutFile $refZip
+          Expand-Archive -LiteralPath $refZip -DestinationPath $refDir -Force
+          $ffx = Get-ChildItem $refDir -Directory -Recurse -Filter fidelityfx | Select-Object -First 1
+          if (!$ffx) { throw 'Reference FidelityFX directory missing' }
+          foreach ($dll in @('amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll')) {
+            if (!(Test-Path (Join-Path $ffx.FullName $dll) -PathType Leaf)) { throw "Missing FidelityFX runtime $dll" }
+          }
+          Copy-Item $ffx.FullName (Join-Path $out.FullName 'fidelityfx') -Recurse -Force
+          Copy-Item LICENSE $out.FullName
+          Get-ChildItem $out.FullName -Recurse -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, [IO.Path]::GetRelativePath($out.FullName,$_.FullName)
+          } | Set-Content (Join-Path $out.FullName 'SHA256SUMS.txt')
           $tokens = $null
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $out.FullName 'Launch-RDNA1.ps1'), [ref]$tokens, [ref]$errors) | Out-Null

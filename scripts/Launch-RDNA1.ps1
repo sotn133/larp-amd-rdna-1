@@ -8,9 +8,13 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $exe = Join-Path $root 'larp.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Extract the complete RDNA1 artifact first.' }
-foreach ($dll in @('dxcompiler.dll','dxil.dll')) {
+foreach ($dll in @('dxcompiler.dll','dxil.dll','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll')) {
     if (!(Test-Path -LiteralPath (Join-Path $root $dll) -PathType Leaf)) { throw "Missing runtime dependency: $dll" }
 }
+$shaderDir = Join-Path $root 'shader-replace'
+if (!(Test-Path $shaderDir -PathType Container) -or !(Get-ChildItem $shaderDir -Filter *.dxil -File)) { throw 'Replacement shaders missing; extract the complete artifact.' }
+$env:LARP_SHADER_REPLACE = $shaderDir
+$env:LARP_FSR_PATH = Join-Path $root 'fidelityfx'
 if (!$GameExe) { $GameExe = Read-Host 'Game executable or folder' }
 $GameExe = $GameExe.Trim().Trim('"')
 if (Test-Path -LiteralPath $GameExe -PathType Container) { $GameExe = Join-Path $GameExe 'game_scarlett_master.exe' }
