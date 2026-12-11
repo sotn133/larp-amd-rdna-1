@@ -15,7 +15,7 @@ jobs:
           fetch-depth: 0
       - name: Recover exact upstream objects
         run: |
-          git fetch --no-tags https://git.gtahub.st/gamingwithhomie69/larp.git f2d29fea48a920b608c2e750d25ebfe06e0288c2
+          git fetch --no-tags https://github.com/larpcity/larp.git f2d29fea48a920b608c2e750d25ebfe06e0288c2
           git cat-file -t f2d29fea48a920b608c2e750d25ebfe06e0288c2
           curl -fL https://raw.githubusercontent.com/cgz12345/larp-nomesh-patch/2b3fc5b6f226251aedbdb1b472a44ab5b180058d/patches/larp-nomesh-compat.patch -o /tmp/mesh.patch
           mkdir -p /tmp/mesh-report
