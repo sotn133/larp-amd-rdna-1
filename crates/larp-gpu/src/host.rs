@@ -10495,6 +10495,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.mesh_emu_common();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -10577,6 +10578,65 @@ impl HostList {
         }
     }
 
+
+    /// Transitions all `mesh_emu` buffers touched by this recording back to
+    /// `COMMON` in a single batched `ResourceBarrier` call at list close.
+    fn mesh_emu_common(&self) {
+        let (out_mask, ind_mask, map_mask, compact_mask) = {
+            let mut d = self.deferred();
+            let masks = (
+                d.mesh_emu_out_srv,
+                d.mesh_emu_ind_arg,
+                d.mesh_emu_map_srv,
+                d.mesh_emu_compact_read,
+            );
+            d.mesh_emu_out_srv = 0;
+            d.mesh_emu_ind_arg = 0;
+            d.mesh_emu_map_srv = 0;
+            d.mesh_emu_compact_read = 0;
+            masks
+        };
+        if (out_mask | ind_mask | map_mask | compact_mask) == 0 {
+            return;
+        }
+        let Some(bufs) = crate::mesh_emu::buffers() else {
+            return;
+        };
+        let mut barriers = Vec::new();
+        for i in 0..bufs.slot_count() {
+            let bit = 1u64 << i;
+            let slot = bufs.slot(i);
+            if (out_mask & bit) != 0 {
+                barriers.push((
+                    &slot.output,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (ind_mask & bit) != 0 {
+                barriers.push((
+                    &slot.indirect,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (map_mask & bit) != 0 {
+                barriers.push((
+                    &slot.slot_map,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (compact_mask & bit) != 0 {
+                barriers.push((
+                    &slot.compact,
+                    D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+        }
+        crate::mesh_emu::transitions(&self.list, &barriers);
+    }
 
     /// Opens the list for recording on one of this thread's allocators,
     /// with nothing of its last recording kept. Only after the list's last
