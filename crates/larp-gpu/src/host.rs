@@ -1988,6 +1988,14 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        let mut options3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let missing_barycentrics = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS3,
+            (&mut options3 as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS3).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>() as u32,
+        ).is_ok() && !options3.BarycentricsSupported.as_bool();
+        larp_shader::emit::set_ps_keep_waterfall_default(is_amd && !on_wine() && missing_barycentrics);
+        tracing::info!(enabled = larp_shader::emit::ps_keep_waterfall_enabled(), "RDNA1 pixel waterfall compatibility");
         // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `LARP_NO_LIVE_QUADS`
         // (the default one and the learned one) work around Windows' driver compiler, which is
         // not there; their form shows coloured spots on lights and glass (issue 632; upstream
