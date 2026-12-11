@@ -1,0 +1,40 @@
+name: Mesh port compatibility audit
+on:
+  push:
+    branches: ['exp/rdna1-mesh-001']
+    paths: ['.github/workflows/mesh-port-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned reference patch
+        run: |
+          curl --fail --location --silent --show-error 'https://raw.githubusercontent.com/cgz12345/larp-nomesh-patch/2b3fc5b6f226251aedbdb1b472a44ab5b180058d/patches/larp-nomesh-compat.patch' -o /tmp/nomesh.patch
+          sha256sum /tmp/nomesh.patch
+      - name: Inspect patch without modifying source
+        shell: bash
+        run: |
+          mkdir -p audit
+          git apply --stat /tmp/nomesh.patch > audit/stat.txt
+          git apply --numstat /tmp/nomesh.patch > audit/numstat.txt
+          git apply --check --verbose /tmp/nomesh.patch > audit/check.txt 2>&1 || true
+          cat audit/check.txt
+          python3 - <<'PY'
+          import pathlib, subprocess, re
+          patch = pathlib.Path('/tmp/nomesh.patch').read_text()
+          chunks = re.split(r'(?m)(?=^diff --git )', patch)
+          with open('audit/per-file.txt', 'w') as out:
+              for chunk in chunks:
+                  if not chunk.startswith('diff --git '): continue
+                  result = subprocess.run(['git','apply','--check','-'],input=chunk,text=True,capture_output=True)
+                  out.write(('OK ' if result.returncode == 0 else 'CONFLICT ') + chunk.splitlines()[0] + '\n' + result.stderr)
+          PY
+          cat audit/per-file.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesh-port-audit
+          path: audit/
