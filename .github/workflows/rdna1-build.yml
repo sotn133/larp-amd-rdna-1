@@ -20,6 +20,8 @@ jobs:
           "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build
         run: cargo build --locked --release -p larp
+      - name: Test mesh cache roundtrip
+        run: cargo test --locked --release -p larp-gpu --lib shader_cache::tests::mesh_cache_roundtrip
       - uses: actions/upload-artifact@v4
         with:
           name: larp-rdna1-experimental

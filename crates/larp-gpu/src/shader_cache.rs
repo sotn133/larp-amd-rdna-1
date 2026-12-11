@@ -762,6 +762,49 @@ mod tests {
     use super::*;
     use larp_shader::emit::key::Profile;
 
+    #[test]
+    fn mesh_cache_roundtrip() {
+        let mut shader = HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![1, 2, 3],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            mesh_emu: None,
+        };
+        assert_eq!(decode(&encode(&shader)), Some(shader.clone()));
+        let attr = MeshOutput {
+            name: "SV_Position".into(), index: 0, kind: 3, comp: 9,
+            interp: 4, row: Some(0), col: 0, cols: 4, dword_offset: 0,
+        };
+        shader.mesh_emu = Some(MeshEmu {
+            threads: 64, max_vertices: 128, max_primitives: 64,
+            vertex_dwords: 4, prim_dwords: 1, reads_group_id: true,
+            vertex_outputs: vec![attr.clone()],
+            prim_outputs: vec![MeshOutput { name: "PRIM".into(), row: None, cols: 1, ..attr }],
+        });
+        let bytes = encode(&shader);
+        assert_eq!(decode(&bytes), Some(shader));
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n]).is_none(), "accepted truncated cache at {n}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode(&trailing).is_none());
+        let mut old = bytes;
+        old[..4].copy_from_slice(b"VSH2");
+        assert!(decode(&old).is_none());
+    }
+
     fn manifest() -> Manifest {
         Manifest {
             sources: "src".into(),
