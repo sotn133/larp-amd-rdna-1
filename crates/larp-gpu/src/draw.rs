@@ -4879,6 +4879,25 @@ impl State {
         } else {
             x
         };
+        // RDNA1 and other adapters without native mesh shading execute the
+        // translated mesh CS and its unpack VS/PS instead of DispatchMesh.
+        // Keep the native path unchanged for hardware mesh pipelines.
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_emu.is_some()
+        {
+            let p = self.quad_pipeline(p);
+            if p.mesh_emu.is_some() {
+                let ran = self.dispatch_mesh_emulated(list, p, x);
+                self.queried(list, ran);
+                if !ran {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    dropped(self.pipeline);
+                }
+                return;
+            }
+        }
+        list.flush_mesh_emu();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -4913,6 +4932,99 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Compatibility path for one-dimensional Mesh Shader dispatches.
+    /// The translated mesh compute shader writes vertex/primitive records into
+    /// a scratch UAV, and the unpack VS renders them with the title's PS.
+    /// Use the conservative immediate path before enabling deferred batching.
+    fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, total: u32) -> bool {
+        let Some(emu) = p.mesh_emu.as_ref() else { return false };
+        let Some(bufs) = crate::mesh_emu::buffers() else { return false };
+        if total == 0 {
+            return true;
+        }
+        let cap = bufs.group_cap(emu.info.group_bytes());
+        if cap == 0 {
+            return false;
+        }
+
+        list.flush_mesh_emu();
+        self.sync_mesh_emu_flush(list);
+        let l = &list.list;
+        let mut base = 0u32;
+        while base < total {
+            let groups = (total - base).min(cap);
+            let Some(vertices) = groups.checked_mul(emu.info.max_primitives)
+                .and_then(|n| n.checked_mul(3))
+            else {
+                return false;
+            };
+            let slot = bufs.next_slot();
+            if !self.bind_inner(
+                list, p, &emu.cs_pso, &emu.cs_root,
+                std::slice::from_ref(&emu.cs_stage), false, true,
+            ) {
+                return false;
+            }
+            let previous = list.mesh_emu_take_output(slot.index);
+            crate::mesh_emu::transition(
+                l, &slot.output, previous, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            // SAFETY: the command list is open; the scratch buffer and
+            // emulated pipeline root arguments remain alive for this list.
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                if let Some(param) = emu.cs_base_param {
+                    l.SetComputeRoot32BitConstant(param, base, 0);
+                }
+                if let Some(param) = emu.cs_map_param {
+                    l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
+                }
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu direct compute slot={} groups={} base={} {}",
+                    slot.index, groups, base, p.name,
+                ));
+                l.Dispatch(groups, 1, 1);
+            }
+            crate::mesh_emu::transition(
+                l, &slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            if !self.bind_inner(list, p, &p.pso, &p.root, &p.stages, false, false) {
+                return false;
+            }
+            self.targets_used(list);
+            // SAFETY: unpack VS reads the scratch output via its root SRV,
+            // and the title's raster targets are bound for this draw.
+            unsafe {
+                self.sent.set(list, false, emu.gfx_srv_param, Arg::Srv, slot.output_va);
+                l.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
+                if !crate::mesh_emu::skip_draw() {
+                    crate::mesh_emu::note_dred(list, || format!(
+                        "mesh_emu direct raster slot={} vertices={} {}",
+                        slot.index, vertices, p.name,
+                    ));
+                    l.DrawInstanced(vertices, 1, 0, 0);
+                }
+            }
+            base += groups;
+        }
+        if self.topology_set && self.topology != 4 {
+            let topology = self.topology;
+            self.topology_set = false;
+            self.set_topology(list, topology);
+        }
+        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+        crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(
+            u64::from(total) * u64::from(emu.info.max_primitives) * 3,
+            Ordering::Relaxed,
+        );
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
