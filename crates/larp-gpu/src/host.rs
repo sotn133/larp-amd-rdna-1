@@ -72,6 +72,7 @@ pub(crate) struct Host {
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
+    mesh_emu_fence: [std::sync::atomic::AtomicU64; 2],
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
@@ -2059,6 +2060,7 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            mesh_emu_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
@@ -9899,6 +9901,11 @@ impl Host {
             }
         }
         if late {
+            let mesh_emu_used = runs.iter().any(|r| r.mesh_emu_used.load(Ordering::Relaxed));
+            if mesh_emu_used {
+                let other = crate::queues::other(queue);
+                self.order(queue, self.mesh_emu_fence[other].load(Ordering::Relaxed), crate::queues::WHY_SHARED);
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -9931,6 +9938,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if mesh_emu_used {
+                self.mesh_emu_fence[queue].store(fence, Ordering::Relaxed);
+            }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let backs: Vec<(usize, usize)> = runs
