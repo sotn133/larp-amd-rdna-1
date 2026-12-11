@@ -721,6 +721,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         return refuse("the program does not translate and has a spilled user-data table".to_owned());
     }
     let mut host = HostShader {
+                mesh_emu: None,
         stage: native.stage,
         dxil: Vec::new(),
         user_data: Vec::new(),
