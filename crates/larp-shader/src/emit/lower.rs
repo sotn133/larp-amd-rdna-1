@@ -14951,6 +14951,180 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn emit_indices_emu(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
+        let v = e.values[0].ok_or("a primitive export without its indices")?;
+        let x = self.i32_of(v)?;
+        let (uav, group_base, flat_lt_prims, max_vertices) = {
+            let m = self.mesh_emu.as_ref().expect("mesh emu");
+            let v = m.vals.as_ref().expect("mesh emu init");
+            (v.uav, v.group_base, v.flat_lt_prims, m.max_vertices)
+        };
+        let guard = self.combine_guards(guard, flat_lt_prims);
+        let flat = self.mesh_thread();
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        // Match hardware `emit_indices`: cull any primitive whose vertex index
+        // exceeds `max_vertices` (using `corner_index_mask()`, so edge-flagged or
+        // out-of-range corners never stretch garbage triangles across shadow maps).
+        let z = self.s.m.i32(0);
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let mask = self.s.m.i32(super::corner_index_mask());
+        let mv = self.s.m.i32(max_vertices);
+        for k in 0..3u32 {
+            let shift = self.s.m.i32(10 * k);
+            let i = self.s.m.bin(c, Bin::LShr, x, shift);
+            let i = self.s.m.bin(c, Bin::And, i, mask);
+            let past = self.s.m.cmp(c, pred::IUGE, i, mv);
+            culled = self.s.m.bin(c, Bin::Or, culled, past);
+        }
+        let cull_word = self.s.m.i32(0x8000_0000);
+        let packed = self.s.m.select(c, culled, cull_word, x);
+        let k2 = self.s.m.i32(2);
+        let byte_off = self.s.m.bin(c, Bin::Shl, flat, k2);
+        let addr = self.s.m.bin(c, Bin::Add, group_base, byte_off);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mask1 = self.s.m.i8(1);
+        let align4 = self.s.m.i32(4);
+        let void = self.s.t.void;
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
+        );
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    fn store_mesh_emu_outputs(
+        &mut self,
+        guard: Option<V>,
+        primitive: bool,
+        stores: &[(usize, u8, Value, Option<bool>)],
+    ) -> Result<(), Why> {
+        if stores.is_empty() {
+            return Ok(());
+        }
+        let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
+        for &(id, col, value, half) in stores {
+            let x = self.i32_of(value)?;
+            let slot = {
+                let m = self.mesh_emu.as_mut().expect("mesh emu");
+                let (sigs, offsets) = if primitive {
+                    (&mut m.prim_sigs, &m.prim_offsets)
+                } else {
+                    (&mut m.vertex_sigs, &m.vertex_offsets)
+                };
+                sigs[id].usage |= 1 << col;
+                offsets[id] + u32::from(col)
+            };
+            items.push((slot, x, half));
+        }
+        items.sort_by_key(|&(slot, _, _)| slot);
+        let mut deduped: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(last) = deduped.last_mut()
+                && last.0 == item.0
+            {
+                *last = item;
+            } else {
+                deduped.push(item);
+            }
+        }
+        let (uav, group_base, bound_guard, base_offset, stride_bytes) = {
+            let v = self
+                .mesh_emu
+                .as_ref()
+                .expect("mesh emu")
+                .vals
+                .as_ref()
+                .expect("mesh emu init");
+            if primitive {
+                (
+                    v.uav,
+                    v.group_base,
+                    v.flat_lt_prims,
+                    v.prim_offset_bytes,
+                    v.prim_stride_bytes,
+                )
+            } else {
+                (
+                    v.uav,
+                    v.group_base,
+                    v.flat_lt_verts,
+                    v.index_bytes,
+                    v.vertex_stride_bytes,
+                )
+            }
+        };
+        let guard = self.combine_guards(guard, bound_guard);
+        let flat = self.mesh_thread();
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let mut converted = Vec::with_capacity(deduped.len());
+        for (slot, mut x, half) in deduped {
+            if let Some(high) = half {
+                if high {
+                    let k16 = self.s.m.i32(16);
+                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+                }
+                let f32t = self.s.t.f32;
+                let f = self
+                    .s
+                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                x = self.as_int(f);
+            }
+            converted.push((slot, x));
+        }
+        let stride = self.s.m.i32(stride_bytes);
+        let rel = self.s.m.bin(c, Bin::Mul, flat, stride);
+        let off = if base_offset == 0 {
+            rel
+        } else {
+            let base_k = self.s.m.i32(base_offset);
+            self.s.m.bin(c, Bin::Add, base_k, rel)
+        };
+        let rec_base = self.s.m.bin(c, Bin::Add, group_base, off);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align4 = self.s.m.i32(4);
+        let void = self.s.t.void;
+        let mut idx = 0;
+        while idx < converted.len() {
+            let start_slot = converted[idx].0;
+            let mut len = 1usize;
+            while len < 4
+                && idx + len < converted.len()
+                && converted[idx + len].0 == start_slot + len as u32
+            {
+                len += 1;
+            }
+            let addr = if start_slot == 0 {
+                rec_base
+            } else {
+                let disp = self.s.m.i32(start_slot * 4);
+                self.s.m.bin(c, Bin::Add, rec_base, disp)
+            };
+            let v0 = converted[idx].1;
+            let v1 = if len > 1 { converted[idx + 1].1 } else { undef };
+            let v2 = if len > 2 { converted[idx + 2].1 } else { undef };
+            let v3 = if len > 3 { converted[idx + 3].1 } else { undef };
+            let mask = self.s.m.i8((1u8 << len) - 1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[uav, addr, undef, v0, v1, v2, v3, mask, align4],
+            );
+            idx += len;
+        }
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
     /// The per-vertex arbitrary row no mesh output entry names but one
     /// (the 2020 compiler's zeroed entry).
     fn unnamed_row(&self) -> Option<u8> {
