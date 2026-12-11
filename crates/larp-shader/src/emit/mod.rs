@@ -112,7 +112,45 @@ pub mod key;
 mod lower;
 mod made;
 pub(crate) mod mesh_emu;
-pub use mesh_emu::{MeshEmu, MeshOutput, unpack_vertex_shader};
+pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader};
+pub use shader::MESH_EMU_SPACE;
+static MESH_EMULATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether console mesh shaders (`HwStage::Ms`) are translated as compute +
+/// unpack vertex shader pairs instead of native `ms_6_6`.
+pub fn set_mesh_emulation(on: bool) {
+    MESH_EMULATION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_mesh_emulation`].
+pub fn mesh_emulation() -> bool {
+    if MESH_EMULATION.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var_os("LARP_MESH_EMULATION").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+/// Whether to avoid emitting DXIL `SV_Barycentrics` / `attributeAtVertex`
+/// (the host GPU has no barycentrics support).
+pub fn set_no_barycentrics(on: bool) {
+    NO_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_no_barycentrics`].
+pub fn no_barycentrics() -> bool {
+    if NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var_os("LARP_NO_BARYCENTRICS").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
 mod own_bits;
 mod rect;
 mod sampler;
