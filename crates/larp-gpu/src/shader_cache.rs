@@ -25,7 +25,7 @@ use std::sync::{Mutex, OnceLock};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::key::Manifest;
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, MeshEmu, MeshOutput, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -485,7 +485,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -530,8 +530,6 @@ pub(crate) fn encode_for_check(s: &HostShader) -> Vec<u8> {
 
 /// Little-endian words and length-prefixed lists.
 fn encode(s: &HostShader) -> Vec<u8> {
-    // Until the mesh metadata format is implemented, never cache emulated shaders.
-    if s.mesh_emu.is_some() { return Vec::new(); }
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -604,6 +602,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
     for &(slot, entry) in &s.slot_views {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
+    }
+    word(&mut out, u32::from(s.mesh_emu.is_some()));
+    if let Some(m) = &s.mesh_emu {
+        for v in [m.threads, m.max_vertices, m.max_primitives, m.vertex_dwords, m.prim_dwords, u32::from(m.reads_group_id)] {
+            word(&mut out, v);
+        }
+        for outputs in [&m.vertex_outputs, &m.prim_outputs] {
+            word(&mut out, outputs.len() as u32);
+            for a in outputs {
+                word(&mut out, a.name.len() as u32);
+                out.extend(a.name.as_bytes());
+                for v in [a.index, u32::from(a.kind), u32::from(a.comp), u32::from(a.interp), u32::from(a.row.is_some()), a.row.unwrap_or(0), u32::from(a.col), u32::from(a.cols), a.dword_offset] {
+                    word(&mut out, v);
+                }
+            }
+        }
     }
     out
 }
@@ -690,6 +704,40 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    fn outputs(r: &mut Reader<'_>) -> Option<Vec<MeshOutput>> {
+        let n = r.word()? as usize;
+        if n > r.0.len() / 40 { return None; }
+        let mut out = Vec::with_capacity(n.min(256));
+        for _ in 0..n {
+            let name = String::from_utf8(r.list()?).ok()?;
+            let index = r.word()?;
+            let kind = u8::try_from(r.word()?).ok()?;
+            let comp = u8::try_from(r.word()?).ok()?;
+            let interp = u8::try_from(r.word()?).ok()?;
+            let present = r.word()?;
+            let value = r.word()?;
+            let row = match present { 0 => None, 1 => Some(value), _ => return None };
+            let col = u8::try_from(r.word()?).ok()?;
+            let cols = u8::try_from(r.word()?).ok()?;
+            let dword_offset = r.word()?;
+            out.push(MeshOutput { name, index, kind, comp, interp, row, col, cols, dword_offset });
+        }
+        Some(out)
+    }
+    let mesh_emu = match r.word()? {
+        0 => None,
+        1 => Some(MeshEmu {
+            threads: r.word()?,
+            max_vertices: r.word()?,
+            max_primitives: r.word()?,
+            vertex_dwords: r.word()?,
+            prim_dwords: r.word()?,
+            reads_group_id: match r.word()? { 0 => false, 1 => true, _ => return None },
+            vertex_outputs: outputs(&mut r)?,
+            prim_outputs: outputs(&mut r)?,
+        }),
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -705,7 +753,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
-        mesh_emu: None,
+        mesh_emu,
     })
 }
 
