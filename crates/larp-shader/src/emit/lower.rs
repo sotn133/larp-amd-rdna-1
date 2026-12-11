@@ -315,6 +315,7 @@ fn pack_offsets(sigs: &[SigElement]) -> (Vec<u32>, u32) {
 }
 
 struct Lower<'a> {
+    mesh_emu: Option<MeshEmuState>,
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -3123,6 +3124,7 @@ impl<'a> Lower<'a> {
             _ => Default::default(),
         };
         Lower {
+            mesh_emu: None,
             s,
             x,
             bad,
@@ -6552,6 +6554,164 @@ impl<'a> Lower<'a> {
             self.s
                 .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
             self.end_guarded(at, &[]);
+        }
+    }
+
+    fn is_mesh(&self) -> bool {
+        self.s.mesh.is_some() || self.mesh_emu.is_some()
+    }
+
+    /// Mesh emulation: the per-group output buffer's layout, its handle, and
+    /// the group's base offset, made in the entry block.
+    fn mesh_emu_init(&mut self) -> Result<(), Why> {
+        let (threads, raw_verts, raw_prims, topology, vertex_dwords, prim_dwords) = {
+            let m = self.mesh_emu.as_ref().expect("mesh emu");
+            (
+                m.threads,
+                m.max_vertices,
+                m.max_primitives,
+                m.topology,
+                m.vertex_dwords,
+                m.prim_dwords,
+            )
+        };
+        if topology != 2 {
+            return Err("a mesh shader not drawing triangles");
+        }
+        if threads == 0 || threads > 1024 || raw_verts > 256 || raw_prims > 256 {
+            return Err("a mesh shader beyond the host's limits");
+        }
+        let max_vertices = raw_verts.min(threads);
+        let max_primitives = raw_prims.min(threads);
+        if max_vertices == 0 || max_primitives == 0 {
+            return Err("an empty mesh shader output");
+        }
+        let index_bytes = max_primitives * 4;
+        let vertex_stride_bytes = vertex_dwords * 4;
+        let prim_offset_bytes = index_bytes + max_vertices * vertex_stride_bytes;
+        let prim_stride_bytes = prim_dwords * 4;
+        let group_bytes = prim_offset_bytes + max_primitives * prim_stride_bytes;
+
+        let e = self.s.entry;
+        let i32t = self.s.t.i32;
+        let uav = self.s.emu_uav_handle();
+        let k0 = self.s.m.i32(0);
+        let local_group = self.s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let flat = self.mesh_thread();
+        let group_stride = self.s.m.i32(group_bytes);
+        let group_base = self.s.m.bin(e, Bin::Mul, local_group, group_stride);
+        let flat_lt_verts = (threads > max_vertices).then(|| {
+            let mv = self.s.m.i32(max_vertices);
+            self.s.m.cmp(e, pred::IULT, flat, mv)
+        });
+        let flat_lt_prims = (threads > max_primitives).then(|| {
+            let mp = self.s.m.i32(max_primitives);
+            self.s.m.cmp(e, pred::IULT, flat, mp)
+        });
+        let m = self.mesh_emu.as_mut().expect("mesh emu");
+        m.max_vertices = max_vertices;
+        m.max_primitives = max_primitives;
+        m.vals = Some(MeshEmuVals {
+            uav,
+            local_group,
+            group_base,
+            flat_lt_verts,
+            flat_lt_prims,
+            index_bytes,
+            vertex_stride_bytes,
+            prim_offset_bytes,
+            prim_stride_bytes,
+        });
+        Ok(())
+    }
+
+    /// Mesh emulation: every primitive this lane owns starts culled.
+    fn mesh_emu_prologue(&mut self) {
+        let (uav, group_base, flat_lt_prims) = {
+            let v = self
+                .mesh_emu
+                .as_ref()
+                .expect("mesh emu")
+                .vals
+                .as_ref()
+                .expect("mesh emu init");
+            (v.uav, v.group_base, v.flat_lt_prims)
+        };
+        let flat = self.mesh_thread();
+        let at = self.begin_guarded(flat_lt_prims);
+        let c = self.cur;
+        let k2 = self.s.m.i32(2);
+        let byte_off = self.s.m.bin(c, Bin::Shl, flat, k2);
+        let addr = self.s.m.bin(c, Bin::Add, group_base, byte_off);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let culled = self.s.m.i32(0x8000_0000);
+        let mask1 = self.s.m.i8(1);
+        let align4 = self.s.m.i32(4);
+        let void = self.s.t.void;
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
+        );
+        self.end_guarded(at, &[]);
+        if std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1") {
+            let m = self.mesh_emu.as_ref().expect("mesh emu");
+            let v = m.vals.as_ref().expect("mesh emu init");
+            let position = m.vertex_sigs.iter().position(|o| o.kind == 3 && o.cols == 4)
+                .map(|i| m.vertex_offsets[i]);
+            let vertex = (v.flat_lt_verts, v.index_bytes, v.vertex_stride_bytes, m.vertex_dwords);
+            let primitive = (v.flat_lt_prims, v.prim_offset_bytes, v.prim_stride_bytes, m.prim_dwords);
+            self.mesh_emu_clear_record(uav, group_base, flat, vertex, position);
+            self.mesh_emu_clear_record(uav, group_base, flat, primitive, None);
+        }
+    }
+
+    fn mesh_emu_clear_record(
+        &mut self, uav: V, group_base: V, flat: V,
+        record: (Option<V>, u32, u32, u32), position: Option<u32>,
+    ) {
+        let (guard, offset, stride, dwords) = record;
+        if dwords == 0 {
+            return;
+        }
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let kstride = self.s.m.i32(stride);
+        let rel = self.s.m.bin(c, Bin::Mul, flat, kstride);
+        let base = self.s.m.bin(c, Bin::Add, group_base, rel);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align4 = self.s.m.i32(4);
+        for i in (0..dwords).step_by(4) {
+            let off = self.s.m.i32(offset + i * 4);
+            let addr = self.s.m.bin(c, Bin::Add, base, off);
+            let mut words = [self.s.m.i32(0); 4];
+            for (j, word) in words.iter_mut().enumerate() {
+                let channel = i + j as u32;
+                if let Some(pos) = position {
+                    if channel >= pos && channel < pos + 4 {
+                        *word = self.s.m.i32(if channel == pos + 3 {
+                            1.0f32.to_bits()
+                        } else {
+                            (-2.0f32).to_bits()
+                        });
+                    }
+                }
+            }
+            let mask = self.s.m.i8((1u8 << (dwords - i).min(4)) - 1);
+            self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140,
+                &[uav, addr, undef, words[0], words[1], words[2], words[3], mask, align4]);
+        }
+        self.end_guarded(at, &[]);
+    }
+
+    fn combine_guards(&mut self, a: Option<V>, b: Option<V>) -> Option<V> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(self.s.m.bin(self.cur, Bin::And, x, y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
         }
     }
 
