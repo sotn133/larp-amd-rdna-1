@@ -77,6 +77,7 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    pub mesh_emu: Option<super::MeshEmu>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -3992,6 +3993,34 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        let mesh_emu = self.mesh_emu.take().map(|m| {
+            let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<u32>| {
+                sigs.into_iter()
+                    .zip(offsets)
+                    .map(|(s, dword_offset)| super::MeshOutput {
+                        name: s.name,
+                        index: s.index,
+                        kind: s.kind,
+                        comp: s.comp,
+                        interp: s.interp,
+                        row: s.row,
+                        col: s.col,
+                        cols: s.cols,
+                        dword_offset,
+                    })
+                    .collect()
+            };
+            super::MeshEmu {
+                threads: m.threads,
+                max_vertices: m.max_vertices,
+                max_primitives: m.max_primitives,
+                vertex_dwords: m.vertex_dwords,
+                prim_dwords: m.prim_dwords,
+                reads_group_id: m.reads_group_id,
+                vertex_outputs: to_outputs(m.vertex_sigs, m.vertex_offsets),
+                prim_outputs: to_outputs(m.prim_sigs, m.prim_offsets),
+            }
+        });
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4000,6 +4029,7 @@ impl<'a> Lower<'a> {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             wave_size,
+            mesh_emu,
             cmp_samplers,
             root_cbvs,
             root_srvs,
