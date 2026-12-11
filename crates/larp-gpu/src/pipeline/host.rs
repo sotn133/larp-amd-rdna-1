@@ -511,6 +511,23 @@ impl Stage {
     }
 }
 
+/// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
+/// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
+pub(crate) struct EmulatedMeshPipeline {
+    pub(crate) info: larp_shader::emit::MeshEmu,
+    pub(crate) cs_pso: ID3D12PipelineState,
+    pub(crate) cs_root: ID3D12RootSignature,
+    pub(crate) cs_stage: Stage,
+    /// Root parameter index of `u0, space 3` (raw UAV output buffer) on `cs_root`.
+    pub(crate) cs_uav_param: u32,
+    /// Root parameter index of `b0, space 3` (1 uint32 `base_group` constant) on `cs_root`.
+    pub(crate) cs_base_param: Option<u32>,
+    /// Root parameter index of `t0, space 3` (raw SRV `slot_map`) on `cs_root`.
+    pub(crate) cs_map_param: Option<u32>,
+    /// Root parameter index of `t0, space 3` (raw SRV output buffer) on `HostPipeline::root`.
+    pub(crate) gfx_srv_param: u32,
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -544,6 +561,7 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    pub(crate) mesh_emu: Option<EmulatedMeshPipeline>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -809,6 +827,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                mesh_emu: None,
             });
         }
         let Some(g) = g else {
@@ -871,6 +890,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                mesh_emu: None,
             });
         }
 
@@ -999,6 +1019,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+                mesh_emu: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
