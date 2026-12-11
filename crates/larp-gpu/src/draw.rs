@@ -4967,6 +4967,8 @@ impl State {
             ) {
                 return false;
             }
+            // Order title UAV producers before the emulated mesh reads them.
+            crate::mesh_emu::uav_barrier_all(l);
             let previous = list.mesh_emu_take_output(slot.index);
             crate::mesh_emu::transition(
                 l, &slot.output, previous, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -4991,6 +4993,10 @@ impl State {
                 l, &slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             );
+            // The translated mesh may also write title UAVs consumed by raster.
+            if emu.cs_stage.translated().stores || emu.cs_stage.translated().stores_images {
+                crate::mesh_emu::uav_barrier_all(l);
+            }
             if !self.bind_inner(list, p, &p.pso, &p.root, &p.stages, false, false) {
                 return false;
             }
@@ -5234,6 +5240,9 @@ impl State {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         );
 
+        if emu.cs_stage.translated().stores || emu.cs_stage.translated().stores_images {
+            crate::mesh_emu::uav_barrier_all(l);
+        }
         if !self.bind_indirect_emulated_gfx(list, p, emu, slot.output_va) {
             return false;
         }
