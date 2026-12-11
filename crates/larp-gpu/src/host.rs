@@ -2331,6 +2331,9 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    mesh_emu_holding: std::sync::atomic::AtomicBool,
+    mesh_emu_used: std::sync::atomic::AtomicBool,
+    mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -6668,6 +6671,9 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             })
         }
     }
@@ -10495,6 +10501,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_mesh_emu();
         self.mesh_emu_common();
         crate::query::close(self);
         self.card_budget_out();
@@ -10522,10 +10529,77 @@ impl HostList {
         self.closed_side(LEASE_LIST);
     }
 
+    /// Defers a rasterizer/OM state change into the open emulated mesh batch so
+    /// viewport/scissor/stencil/blend/depth-bounds changes never force a flush.
+    /// Returns `false` if no mesh batch is open (caller should emit immediately).
+    pub(crate) fn mesh_emu_defer_om(&self, change: crate::mesh_emu::OmChange) -> bool {
+        if !self.mesh_emu_holding.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut d = self.deferred();
+        if d.mesh_emu_batch.is_empty() {
+            return false;
+        }
+        d.mesh_emu_om_tail.push(change);
+        true
+    }
+
+    /// Stash an emulated mesh draw for batched 3-phase processing on
+    /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
+    /// would collide or the batch reached `RING` items.
+    pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
+        let bit = 1u64 << item.slot_index;
+        let mut d = self.deferred();
+        if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
+            let items = std::mem::take(&mut d.mesh_emu_batch);
+            let tail = std::mem::take(&mut d.mesh_emu_om_tail);
+            d.mesh_emu_batch_mask = 0;
+            drop(d);
+            if !items.is_empty() || !tail.is_empty() {
+                crate::mesh_emu::flush_batch(self, &items, &tail);
+                self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+            }
+            d = self.deferred();
+        }
+        if !d.mesh_emu_om_tail.is_empty() {
+            item.pre_om = std::mem::take(&mut d.mesh_emu_om_tail);
+        }
+        d.mesh_emu_batch_mask |= bit;
+        d.mesh_emu_batch.push(item);
+        self.mesh_emu_holding.store(true, Ordering::Relaxed);
+    }
+
+    /// Number of times [`HostList::flush_mesh_emu`] has emitted commands into
+    /// this list so `draw::State` can invalidate cached root/PSO/topology state.
+    pub(crate) fn mesh_emu_flush_gen(&self) -> u32 {
+        self.mesh_emu_flush_gen.load(Ordering::Relaxed)
+    }
+
+    /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
+    pub(crate) fn flush_mesh_emu(&self) {
+        if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let (items, tail) = {
+            let mut d = self.deferred();
+            d.mesh_emu_batch_mask = 0;
+            (
+                std::mem::take(&mut d.mesh_emu_batch),
+                std::mem::take(&mut d.mesh_emu_om_tail),
+            )
+        };
+        if items.is_empty() && tail.is_empty() {
+            return;
+        }
+        crate::mesh_emu::flush_batch(self, &items, &tail);
+        self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `output`
     /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
     pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
         let bit = 1u64 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_out_srv & bit) != 0 {
@@ -10540,6 +10614,7 @@ impl HostList {
     /// buffer on this list (`COMMON` on first use, else `INDIRECT_ARGUMENT`)
     /// and marks it as `INDIRECT_ARGUMENT`.
     pub(crate) fn mesh_emu_take_indirect(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
         let bit = 1u64 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_ind_arg & bit) != 0 {
@@ -10554,6 +10629,7 @@ impl HostList {
     /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
     pub(crate) fn mesh_emu_take_slot_map(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
         let bit = 1u64 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_map_srv & bit) != 0 {
@@ -10568,6 +10644,7 @@ impl HostList {
     /// buffer on this list (`COMMON` on first use, else `INDEX_BUFFER | INDIRECT_ARGUMENT`)
     /// and marks it as `INDEX_BUFFER | INDIRECT_ARGUMENT`.
     pub(crate) fn mesh_emu_take_compact(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
         let bit = 1u64 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_compact_read & bit) != 0 {
@@ -10705,6 +10782,9 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        self.mesh_emu_holding.store(false, Ordering::Relaxed);
+        self.mesh_emu_used.store(false, Ordering::Relaxed);
+        self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
