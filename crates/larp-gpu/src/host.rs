@@ -1988,6 +1988,24 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // Select the translator path before any shader cache lookup.
+        let mut mesh_options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mut mesh_model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let native_mesh = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            (&raw mut mesh_options).cast(),
+            size_of_val(&mesh_options) as u32,
+        ).is_ok() && device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut mesh_model).cast(),
+            size_of_val(&mesh_model) as u32,
+        ).is_ok() && mesh_options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && mesh_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        larp_shader::emit::set_mesh_emulation(!native_mesh);
+        tracing::info!(native_mesh, emulated = larp_shader::emit::mesh_emulation(),
+            "mesh shader compatibility selection");
         let mut options3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
         let missing_barycentrics = device.CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS3,
