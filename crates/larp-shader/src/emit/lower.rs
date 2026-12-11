@@ -3070,7 +3070,7 @@ impl<'a> Lower<'a> {
         let mut mesh_emu = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
-            if false && super::mesh_emulation() { // Enable only after renderer integration.
+            if super::mesh_emulation() {
                 // The group in whole console waves: the emulated compute
                 // program's threads are the host wave size's multiple.
                 let wave = if x.native.wave64 { 64 } else { 32 };
