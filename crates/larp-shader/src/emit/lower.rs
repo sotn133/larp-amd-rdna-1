@@ -2849,6 +2849,7 @@ impl<'a> Lower<'a> {
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
+        if super::no_barycentrics() { s.inputs.retain(|e| e.kind != 28); }
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
@@ -4471,6 +4472,7 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if super::no_barycentrics() { return Val::I32(self.s.m.i32((1.0f32 / 3.0).to_bits())); }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -13134,7 +13136,7 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
+                let eval = if self.per_vertex(attribute.row) && !super::no_barycentrics() {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -13313,8 +13315,21 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        let fallback = super::no_barycentrics();
+        let is_float = self.s.inputs[id].comp == 9;
+        let native_mode = if fallback && is_float {
+            self.x.io.interps.iter().find_map(|(_, i)| match *i {
+                Interp::Interpolated { attribute, barycentric, .. } if attribute.row == row => interp_mode(barycentric),
+                _ => None,
+            })
+        } else { None };
         let mode = match eval {
-            Eval::Mode(mode) => mode,
+            Eval::Mode(mode) => {
+                if fallback && !is_float { 1 }
+                else if fallback && self.per_vertex(row) { native_mode.unwrap_or(mode) }
+                else { mode }
+            }
+            Eval::Weights { .. } if fallback && is_float => native_mode.unwrap_or(2),
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -13347,6 +13362,12 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if super::no_barycentrics() {
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32),
+                _ => self.s.m.f32(0),
+            };
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;

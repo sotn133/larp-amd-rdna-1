@@ -1994,6 +1994,8 @@ fn create() -> windows::core::Result<Host> {
             (&mut options3 as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS3).cast(),
             std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>() as u32,
         ).is_ok() && !options3.BarycentricsSupported.as_bool();
+        larp_shader::emit::set_no_barycentrics(missing_barycentrics);
+        tracing::info!(approximate = larp_shader::emit::no_barycentrics(), "barycentric compatibility");
         larp_shader::emit::set_ps_keep_waterfall_default(is_amd && !on_wine() && missing_barycentrics);
         tracing::info!(enabled = larp_shader::emit::ps_keep_waterfall_enabled(), "RDNA1 pixel waterfall compatibility");
         // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `LARP_NO_LIVE_QUADS`

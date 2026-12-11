@@ -95,7 +95,7 @@ fn host_values(hash: &mut blake3::Hasher) {
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled())]);
+    hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled()), u8::from(larp_shader::emit::no_barycentrics())]);
     // And the programs whose heap indices are marked non-uniform: their default list
     // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
     for program in larp_shader::emit::heap_nonuniform_programs() {
