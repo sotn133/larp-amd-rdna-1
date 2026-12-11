@@ -1,0 +1,31 @@
+name: Mesh three-way merge probe
+on:
+  push:
+    branches: ['exp/rdna1-mesh-001']
+    paths: ['.github/workflows/mesh-merge-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '6b5c936a56d376f6b3d24225be9cd855eae73b5a'
+          fetch-depth: 0
+      - name: Inspect reference and merge
+        shell: bash
+        run: |
+          git remote add nomesh https://github.com/cgz12345/larp-nomesh-patch.git
+          git fetch --no-tags nomesh main
+          git show 2b3fc5b6f226251aedbdb1b472a44ab5b180058d:patches/larp-nomesh-compat.patch > /tmp/mesh.patch
+          mkdir -p /tmp/report
+          git apply --3way --index /tmp/mesh.patch > /tmp/report/merge.txt 2>&1 || true
+          git status --short > /tmp/report/status.txt
+          git diff --name-only --diff-filter=U > /tmp/report/conflicts.txt
+          cat /tmp/report/merge.txt /tmp/report/status.txt
+          git diff --cached --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesh-merge-probe
+          path: /tmp/report/
