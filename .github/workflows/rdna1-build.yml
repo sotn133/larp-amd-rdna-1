@@ -38,6 +38,17 @@ jobs:
             if (!(Test-Path $source)) { throw "Missing SDK runtime $dll" }
             Copy-Item $source $out.FullName
           }
+          # Match the executable's D3D12SDKVersion=620 (apps/larp/src/agility.rs).
+          $sdk = Join-Path $env:RUNNER_TEMP 'agility-1.620.2'
+          $zip = "$sdk.zip"
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath $sdk -Force
+          $runtime = New-Item -ItemType Directory -Force (Join-Path $out.FullName 'D3D12')
+          foreach ($dll in @('D3D12Core.dll','d3d12SDKLayers.dll')) {
+            $source = Join-Path $sdk "build/native/bin/x64/$dll"
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing Agility SDK runtime $dll" }
+            Copy-Item -LiteralPath $source -Destination $runtime.FullName
+          }
           $tokens = $null
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $out.FullName 'Launch-RDNA1.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
