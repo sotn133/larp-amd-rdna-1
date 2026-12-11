@@ -485,7 +485,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -530,6 +530,8 @@ pub(crate) fn encode_for_check(s: &HostShader) -> Vec<u8> {
 
 /// Little-endian words and length-prefixed lists.
 fn encode(s: &HostShader) -> Vec<u8> {
+    // Until the mesh metadata format is implemented, never cache emulated shaders.
+    if s.mesh_emu.is_some() { return Vec::new(); }
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -703,6 +705,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        mesh_emu: None,
     })
 }
 
